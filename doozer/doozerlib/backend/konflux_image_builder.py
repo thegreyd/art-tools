@@ -1066,6 +1066,11 @@ class KonfluxImageBuilder:
             "art-nvr": nvr,
         }
 
+        queue_timeout_minutes = metadata.config.konflux.queue_timeout
+        if queue_timeout_minutes:
+            annotations["art-queue-timeout-minutes"] = str(queue_timeout_minutes)
+            logger.info(f"Setting custom queue timeout: {queue_timeout_minutes} minutes")
+
         build_timeout_minutes = metadata.config.konflux.build_timeout
         if build_timeout_minutes:
             annotations["art-overall-timeout-minutes"] = str(build_timeout_minutes)

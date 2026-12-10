@@ -1684,8 +1684,13 @@
             "legacy"
           ]
         },
+        "queue_timeout": {
+          "description": "Time in minutes a Konflux PipelineRun can wait to start. Defaults to 720 minutes.",
+          "type": "integer",
+          "minimum": 1
+        },
         "build_timeout": {
-          "description": "Build timeout in minutes for konflux builds",
+          "description": "Build timeout in minutes from the start of a Konflux PipelineRun. Defaults to 300 minutes.",
           "type": "integer",
           "minimum": 1
         },

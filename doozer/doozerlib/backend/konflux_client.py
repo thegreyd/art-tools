@@ -2212,7 +2212,8 @@ class KonfluxClient:
         namespace: Optional[str] = None,
     ) -> PipelineRunInfo:
         """
-        Wait for a PipelineRun to complete. Timeout must be specified via the 'art-overall-timeout-minutes' annotation on the PipelineRun.
+        Wait for a PipelineRun to complete. The watcher enforces separate queue and execution timeouts.
+        Override them with the 'art-queue-timeout-minutes' and 'art-overall-timeout-minutes' annotations, respectively.
         :param pipelinerun_name: The name of the PipelineRun.
         :param namespace: The namespace of the PipelineRun.
         :return: The PipelineRunInfo object.

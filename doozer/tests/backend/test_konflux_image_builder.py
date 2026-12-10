@@ -2670,8 +2670,8 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         start_build.assert_not_awaited()
 
 
-class TestStartBuildEnablePackageRegistryProxy(unittest.IsolatedAsyncioTestCase):
-    """Tests for enable_package_registry_proxy config being read and passed to ImageBuildParams."""
+class TestStartBuildConfiguration(unittest.IsolatedAsyncioTestCase):
+    """Tests for image configuration passed to ImageBuildParams."""
 
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -2709,6 +2709,7 @@ class TestStartBuildEnablePackageRegistryProxy(unittest.IsolatedAsyncioTestCase)
         metadata.config.get.return_value = {}
         metadata.config.konflux.get.return_value = False
         metadata.config.konflux.build_timeout = None
+        metadata.config.konflux.queue_timeout = None
         metadata.get_arches.return_value = ["x86_64"]
         metadata.get_konflux_network_mode.return_value = "open"
         metadata.is_cachi2_enabled.return_value = False
@@ -2775,6 +2776,16 @@ class TestStartBuildEnablePackageRegistryProxy(unittest.IsolatedAsyncioTestCase)
         build_params = await self._run_start_build(enable_package_registry_proxy=None)
         self.assertIsNone(build_params.enable_package_registry_proxy)
 
+    async def test_timeout_overrides_are_passed_as_separate_annotations(self):
+        metadata = self._metadata()
+        metadata.config.konflux.queue_timeout = 900
+        metadata.config.konflux.build_timeout = 420
+
+        build_params = await self._run_start_build(metadata=metadata)
+
+        self.assertEqual(build_params.annotations["art-queue-timeout-minutes"], "900")
+        self.assertEqual(build_params.annotations["art-overall-timeout-minutes"], "420")
+
     async def test_build_argument_overrides_merge_with_effective_config(self):
         from artcommonlib.model import Model
 
@@ -2814,7 +2825,7 @@ class TestStartBuildEnablePackageRegistryProxy(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(params.build_args, args)
 
 
-class TestStartBuildExtraBuildArgs(TestStartBuildEnablePackageRegistryProxy):
+class TestStartBuildExtraBuildArgs(TestStartBuildConfiguration):
     """Tests for KonfluxImageBuilderConfig.build_args overriding the build-args PLR param by key."""
 
     def _builder(self, build_args):

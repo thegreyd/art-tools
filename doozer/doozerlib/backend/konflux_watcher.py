@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 from dateutil import parser
 from kubernetes.client import ApiClient, Configuration, CoreV1Api
-from kubernetes.dynamic import DynamicClient
+from kubernetes.dynamic import DynamicClient, exceptions
 
 from .pipelinerun_utils import PipelineRunInfo, PodInfo
 
@@ -33,9 +33,9 @@ class KonfluxWatcher:
     _instances: Dict[str, "KonfluxWatcher"] = {}
     _instances_lock = threading.Lock()
 
-    # Default Maximum time for a PipelineRun to complete before cancelling it.
-    # Can be overridden in build metadata.
-    DEFAULT_OVERALL_TIMEOUT = datetime.timedelta(hours=5)
+    # Queue and build budgets can be overridden independently in image metadata.
+    DEFAULT_QUEUE_TIMEOUT = datetime.timedelta(hours=12)
+    DEFAULT_BUILD_TIMEOUT = datetime.timedelta(hours=5)
     # Maximum time for a pod to stay pending before cancelling the PipelineRun
     DEFAULT_POD_PENDING_TIMEOUT = datetime.timedelta(hours=2)
 
@@ -282,70 +282,92 @@ class KonfluxWatcher:
 
     def _cancel_if_timed_out(self, pipelinerun_name: str, pipelinerun_dict: Dict, api):
         """Check for timeout conditions and cancel the PipelineRun if needed."""
-        # Skip if PLR is already terminal
         info = PipelineRunInfo(pipelinerun_dict, {})
         if info.is_terminal():
             return
 
-        # Get creation timestamp from the PLR metadata
-        creation_timestamp_str = pipelinerun_dict.get('metadata', {}).get('creationTimestamp')
-        if creation_timestamp_str:
-            # Parse the timestamp (it's in ISO format)
-            try:
-                start_time = parser.isoparse(creation_timestamp_str)
-                current_time = datetime.datetime.now(tz=datetime.timezone.utc)
-
-                should_cancel = False
-
-                # Check for custom timeout annotation
-                overall_timeout = self.DEFAULT_OVERALL_TIMEOUT
-                annotations = pipelinerun_dict.get('metadata', {}).get('annotations', {})
-                timeout_minutes_str = annotations.get('art-overall-timeout-minutes')
-                if timeout_minutes_str:
-                    try:
-                        timeout_minutes = int(timeout_minutes_str)
-                        overall_timeout = datetime.timedelta(minutes=timeout_minutes)
-                        self._logger.debug(f"Using custom timeout for {pipelinerun_name}: {timeout_minutes} minutes")
-                    except ValueError:
-                        self._logger.warning(
-                            f"Invalid timeout annotation value for {pipelinerun_name}: {timeout_minutes_str}"
-                        )
-
-                # Check overall timeout
-                if current_time - start_time > overall_timeout:
-                    self._logger.error(f"PipelineRun {pipelinerun_name} exceeded overall timeout {overall_timeout}")
-                    should_cancel = True
-                else:
-                    # Check pending pods timeout
-                    with self._cache_lock:
-                        for pod_name, (pod_dict, _) in self._pod_cache.get(pipelinerun_name, {}).items():
-                            pod_info = PodInfo(pod_dict, {})
-                            if pod_info.phase == "Pending":
-                                age = pod_info.get_age(current_time)
-                                if age > self.DEFAULT_POD_PENDING_TIMEOUT:
-                                    self._logger.error(
-                                        f"Pod {pod_info.name} has been pending for {age}, exceeds threshold {self.DEFAULT_POD_PENDING_TIMEOUT}"
-                                    )
-                                    should_cancel = True
-                                    break  # Don't check other pods after finding one that exceeded timeout
-
-                # Cancel if either timeout condition was met
-                if should_cancel:
-                    self._logger.info(f"Cancelling PipelineRun {pipelinerun_name}")
-                    try:
-                        api.patch(
-                            name=pipelinerun_name,
-                            namespace=self.namespace,
-                            body={"spec": {"status": "Cancelled"}},
-                            content_type="application/merge-patch+json",
-                            _request_timeout=self.request_timeout,
-                        )
-                    except Exception as e:
-                        self._logger.error(f"Failed to cancel PipelineRun {pipelinerun_name}: {e}")
-            except Exception as e:
-                self._logger.warning(f"Failed to parse creationTimestamp for {pipelinerun_name}: {e}")
+        metadata = pipelinerun_dict.get("metadata", {})
+        start_timestamp = pipelinerun_dict.get("status", {}).get("startTime")
+        condition = info.find_condition("Succeeded")
+        queued = (
+            not start_timestamp
+            or pipelinerun_dict.get("spec", {}).get("status") == "PipelineRunPending"
+            or (condition is not None and condition.reason == "PipelineRunPending")
+        )
+        if queued:
+            timestamp_field = "metadata.creationTimestamp"
+            timestamp = metadata.get("creationTimestamp")
+            timeout_type = "queue"
+            timeout = self.DEFAULT_QUEUE_TIMEOUT
+            annotation = "art-queue-timeout-minutes"
         else:
-            self._logger.warning(f"PipelineRun {pipelinerun_name} has no creationTimestamp")
+            timestamp_field = "status.startTime"
+            timestamp = start_timestamp
+            timeout_type = "build"
+            timeout = self.DEFAULT_BUILD_TIMEOUT
+            annotation = "art-overall-timeout-minutes"
+
+        if not timestamp:
+            self._logger.warning("PipelineRun %s has no %s", pipelinerun_name, timestamp_field)
+            return
+
+        current_time = datetime.datetime.now(tz=datetime.timezone.utc)
+        try:
+            elapsed = current_time - parser.isoparse(timestamp)
+        except (TypeError, ValueError, OverflowError) as e:
+            self._logger.warning("Invalid %s for PipelineRun %s: %s", timestamp_field, pipelinerun_name, e)
+            return
+
+        timeout_minutes = (metadata.get("annotations") or {}).get(annotation)
+        if timeout_minutes is not None:
+            try:
+                minutes = int(timeout_minutes)
+                if minutes <= 0:
+                    raise ValueError("timeout must be positive")
+                timeout = datetime.timedelta(minutes=minutes)
+            except (TypeError, ValueError, OverflowError):
+                self._logger.warning("Invalid %s for PipelineRun %s: %s", annotation, pipelinerun_name, timeout_minutes)
+
+        reason = None
+        if elapsed > timeout:
+            reason = f"PipelineRun {pipelinerun_name} exceeded {timeout_type} timeout {timeout}"
+        elif not queued:
+            with self._cache_lock:
+                for pod_dict, _ in self._pod_cache.get(pipelinerun_name, {}).values():
+                    pod_info = PodInfo(pod_dict, {})
+                    if pod_info.phase != "Pending":
+                        continue
+                    age = pod_info.get_age(current_time)
+                    if age > self.DEFAULT_POD_PENDING_TIMEOUT:
+                        reason = (
+                            f"Pod {pod_info.name} has been pending for {age}, "
+                            f"exceeds threshold {self.DEFAULT_POD_PENDING_TIMEOUT}"
+                        )
+                        break
+
+        if reason is None:
+            return
+
+        self._logger.error(reason)
+        self._logger.info("Cancelling PipelineRun %s", pipelinerun_name)
+        body = {"spec": {"status": "Cancelled"}}
+        if resource_version := metadata.get("resourceVersion"):
+            # Defer to the next poll if the run started or changed since we read it.
+            body["metadata"] = {"resourceVersion": resource_version}
+        try:
+            api.patch(
+                name=pipelinerun_name,
+                namespace=self.namespace,
+                body=body,
+                content_type="application/merge-patch+json",
+                _request_timeout=self.request_timeout,
+            )
+        except exceptions.ConflictError:
+            self._logger.debug(
+                "PipelineRun %s changed before cancellation. Rechecking on the next poll", pipelinerun_name
+            )
+        except Exception as e:
+            self._logger.error("Failed to cancel PipelineRun %s: %s", pipelinerun_name, e)
 
     def _cleanup_disappeared_pipelineruns(self, seen_plrs: set):
         """Remove non-terminal PipelineRuns that have disappeared from the cluster.
